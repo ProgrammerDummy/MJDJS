@@ -31,14 +31,31 @@ pub fn cached_hostname() -> &'static str {
 }
 
 #[derive(Parser)]
+#[command(
+    name = "worker-agent",
+    about = "Registers with a scheduler-server, pulls jobs, runs them and reports results",
+    after_help = "Ctrl-C (SIGINT) stops taking work and lets running jobs finish, then exits after at most 30s.\nRUST_LOG sets the log level (default: info)."
+)]
 struct Args {
-    #[arg(long)]
+    /// Address of the scheduler-server
+    #[arg(long, default_value = "127.0.0.1:50051")]
     scheduler_addr: SocketAddr,
-    #[arg(long, default_value = "1")]
+
+    /// How many jobs this worker runs at once
+    #[arg(long, default_value_t = 1)]
     max_concurrent_jobs: u32,
-    #[arg(long, value_parser = parse_kv)]
+
+    /// Name sent at Register (default: this machine's hostname). Set it to tell apart several
+    /// workers on one machine.
+    #[arg(long)]
+    hostname: Option<String>,
+
+    /// A capability this worker offers, as key=value. Repeat for more than one.
+    #[arg(long = "capability", value_parser = parse_kv)]
     capabilities: Vec<(String, String)>,
-    #[arg(long, value_parser = parse_kv)]
+
+    /// A tag for this worker, as key=value. Repeat for more than one.
+    #[arg(long = "tag", value_parser = parse_kv)]
     tags: Vec<(String, String)>,
 }
 
@@ -51,7 +68,14 @@ fn parse_kv(s: &str) -> Result<(String, String), String> {
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt::init();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        //no colour codes when stdout is redirected to a file, so logs stay greppable
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+        .init();
     let args = Args::parse();
 
     let mut registry = ExecutorRegistry::new();
@@ -175,7 +199,10 @@ metadata about worker?
 fn worker_descriptor(args: &Args, registry: &ExecutorRegistry) -> proto::Worker {
     proto::Worker {
         capabilities: args.capabilities.clone().into_iter().collect(),
-        hostname: cached_hostname().into(),
+        hostname: args
+            .hostname
+            .clone()
+            .unwrap_or_else(|| cached_hostname().into()),
         tags: args.tags.clone().into_iter().collect(),
         //job_types is derived from the registry
         job_types_supported: registry.job_types(),

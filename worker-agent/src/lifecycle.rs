@@ -63,6 +63,8 @@ pub async fn register_with_retry(addr: SocketAddr, worker: &proto::Worker) -> Op
             continue;
         };
 
+        tracing::info!(worker_id = %worker_uuid, scheduler = %addr, "registered with scheduler");
+
         return Some(worker_uuid);
     }
 }
