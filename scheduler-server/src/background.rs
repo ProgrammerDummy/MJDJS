@@ -108,6 +108,12 @@ pub async fn run_death_detector(state: SchedulerState) {
                     continue;
                 };
 
+                tracing::info!(
+                    worker_id = %worker_uuid,
+                    jobs_held = removed_worker.assigned_jobs.len(),
+                    "heartbeat deadline expired, worker declared dead"
+                );
+
                 let jobs_to_be_reassigned = removed_worker.assigned_jobs;
 
                 if jobs_to_be_reassigned.is_empty() {

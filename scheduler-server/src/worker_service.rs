@@ -317,6 +317,8 @@ impl WorkerService for MyWorkerService {
         let new_worker_id: WorkerId = Uuid::now_v7();
         let now = std::time::Instant::now();
 
+        tracing::info!(worker_id = %new_worker_id, hostname = %registered_worker.hostname, "worker registered");
+
         //seeding heartbeat deadline immediately after uuid creation
         //if unresponsive, will be detected by run_death_detector
         {
@@ -398,6 +400,13 @@ impl WorkerService for MyWorkerService {
                 )?;
             }
         }
+
+        tracing::info!(
+            job_id = %job_uuid,
+            worker_id = %worker_uuid,
+            dispatch_token = job_result.dispatch_token,
+            "result accepted"
+        );
 
         Ok(Response::new(()))
     }
@@ -519,6 +528,8 @@ impl WorkerService for MyWorkerService {
             requirements: job.requirements,
             metadata: job.metadata,
         };
+
+        tracing::info!(job_id = %dispatched.id, worker_id = %worker_uuid, dispatch_token, "job dispatched");
 
         let proto_job =
             proto::Job::try_from(dispatched).map_err(|_| Status::internal("job was invalid"))?;
