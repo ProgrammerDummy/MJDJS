@@ -22,3 +22,7 @@ target
 
 .cargo/
 #my custom folder
+
+# chaos test run logs and python caches
+chaos_test_scripts/runs/
+__pycache__/
