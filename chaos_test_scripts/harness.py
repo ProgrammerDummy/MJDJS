@@ -21,15 +21,18 @@ Typical use:
 Requires Python 3.8+.
 """
 
+import csv
 import json
+import math
 import os
+import statistics
 import re
 import subprocess
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -39,6 +42,9 @@ NIL_JOB_ID = "00000000-0000-0000-0000-000000000000"
 
 # scheduler-client exit codes (see scheduler-client/src/main.rs)
 EXIT_OK, EXIT_NOT_FOUND, EXIT_SERVER_ERROR, EXIT_VALIDATION, EXIT_TIMEOUT = 0, 1, 2, 3, 4
+
+# States a job never leaves (CompletedJobOutcome on the server). Every other state can still change.
+TERMINAL_STATES = ("succeeded", "dead_lettered", "abandoned")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -367,3 +373,112 @@ class Cluster:
             value = f.group(2)
             fields[f.group(1)] = value[1:-1] if value.startswith('"') else value
         return state, fields
+
+    def wait_for_terminal(
+        self, job_ids: Sequence[str], timeout: float, interval: float = 0.5
+    ) -> Dict[str, Optional[str]]:
+        """Polls `status` until every job is in a TERMINAL_STATE or `timeout` seconds pass.
+
+        Returns {job_id: last state seen} for every job, in both cases; None means the last
+        check answered NotFound. It never raises on timeout: the caller decides what a job that
+        is still "running" at the deadline means, and gets the full picture to report it.
+
+        A job is checked again only while it is not terminal, so each round costs one client
+        call per unfinished job, not one per job.
+        """
+        last: Dict[str, Optional[str]] = {job_id: None for job_id in job_ids}
+        pending = set(job_ids)
+        deadline = time.monotonic() + timeout
+
+        while pending:
+            for job_id in list(pending):
+                state, _ = self.status(job_id)
+                last[job_id] = state
+                if state in TERMINAL_STATES:
+                    pending.discard(job_id)
+            if not pending or time.monotonic() >= deadline:
+                break
+            time.sleep(interval)
+
+        return last
+
+
+# ---------------------------------------------------------------------------------------------
+# Results
+# ---------------------------------------------------------------------------------------------
+
+
+def percentile(values: Sequence[float], q: float) -> Optional[float]:
+    """The q-th percentile (0 < q < 1) by the nearest-rank method, or None if there are too few
+    values for it to mean anything.
+
+    Nearest rank: sort, take the value at position ceil(q * n). The result is always a value
+    that was actually measured, which is the usual convention for latency reports.
+
+    Guard: a pq estimate needs at least 1 / (1 - q) samples, otherwise there is not even one
+    sample above it and "p99" is just the max under another name. So p90 needs 10 values,
+    p95 needs 20, p99 needs 100. Even at the minimum the estimate is rough; the tail is where
+    you have the fewest samples.
+    """
+    n = len(values)
+    if n == 0 or n < math.ceil(round(1 / (1 - q), 9)):
+        return None
+    rank = math.ceil(q * n)  # 1-based
+    return sorted(values)[rank - 1]
+
+
+def summarize(values: Sequence[float]) -> Dict[str, Optional[float]]:
+    """n, min, mean, stdev, variance, p50, p90, p95, p99 and max of a list of measurements.
+
+    stdev and variance are the sample versions (divide by n - 1) and need at least 2 values.
+    Percentiles that don't have enough samples behind them are None (see percentile()).
+    """
+    n = len(values)
+    return {
+        "n": n,
+        "min": min(values) if n else None,
+        "mean": statistics.mean(values) if n else None,
+        "stdev": statistics.stdev(values) if n >= 2 else None,
+        "variance": statistics.variance(values) if n >= 2 else None,
+        "p50": percentile(values, 0.50),
+        "p90": percentile(values, 0.90),
+        "p95": percentile(values, 0.95),
+        "p99": percentile(values, 0.99),
+        "max": max(values) if n else None,
+    }
+
+
+def _cell(value: object, decimals: int) -> str:
+    if value is None:
+        return "-"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, float):
+        return f"{value:.{decimals}f}"
+    return str(value)
+
+
+def markdown_table(headers: Sequence[str], rows: Sequence[Sequence[object]], decimals: int = 3) -> str:
+    """A GitHub Markdown table with padded columns, readable both raw and rendered.
+
+    Floats are shown with `decimals` places, None as "-", booleans as yes/no.
+    """
+    cells = [[_cell(v, decimals) for v in row] for row in rows]
+    widths = [max([len(h)] + [len(r[i]) for r in cells]) for i, h in enumerate(headers)]
+
+    def line(values: Sequence[str]) -> str:
+        return "| " + " | ".join(v.ljust(w) for v, w in zip(values, widths)) + " |"
+
+    out = [line(headers), "|" + "|".join("-" * (w + 2) for w in widths) + "|"]
+    out += [line(r) for r in cells]
+    return "\n".join(out)
+
+
+def write_csv(path: Path, headers: Sequence[str], rows: Sequence[Sequence[object]]) -> None:
+    """Writes the raw rows, full precision, one row per run. Keep this file even when you only
+    publish the summary: every number in the summary can be recomputed from it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(headers)
+        w.writerows(rows)
